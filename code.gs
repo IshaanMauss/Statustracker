@@ -1,4 +1,4 @@
-/**
+﻿/**
  * AEZ Live - HEADLESS API BACKEND (v4)
  *
  * SHEET ARCHITECTURE (6 tabs total):
@@ -50,6 +50,7 @@ var DASHBOARD_CACHE_KEY = "aez_live_dashboard_v2";
 var DASHBOARD_CACHE_TTL_SEC = 8;
 var ADMIN_QUEUE_KEY = "aez_live_admin_queue_v1";
 var ADMIN_NOTIF_KEY = "aez_live_admin_notifications_v1";
+var UNDO_PREFIX = "aez_live_undo_";
 var TZ = "GMT+5:30";
 
 var EMP_DAILY = "Emp Daily Tracker";
@@ -86,6 +87,14 @@ function doGet(e) {
       });
     }
 
+    if (action === "sendDailySummary") {
+      var summaryEmail = ((e.parameter.email || "") + "").toLowerCase().trim();
+      if (summaryEmail !== CEO_EMAIL.toLowerCase().trim()) {
+        return buildJSONResponse({ status: "error", message: "CEO access required." });
+      }
+      return buildJSONResponse({ status: "success", message: sendDailySummaryEmail() });
+    }
+
     var dashboardData = getLiveDashboard();
     return buildJSONResponse({ status: "success", data: dashboardData });
   } catch (err) {
@@ -115,6 +124,11 @@ function doPost(e) {
       });
     }
 
+    if (action === "Undo Action") {
+      var undoMessage = undoRecentAction(payload.undoToken, userEmail);
+      return buildJSONResponse({ status: "success", message: undoMessage });
+    }
+
     if (role === "teach" && !roles.isTeach && !roles.isCEO) {
       return buildJSONResponse({ status: "error", message: "Error: '" + userEmail + "' not found in Teacher Status. Check the email is added there exactly (lowercase, no spaces)." });
     }
@@ -123,6 +137,10 @@ function doPost(e) {
     }
 
     var result = "";
+    var undoToken = "";
+    if (["Active", "On Break", "Offline", "On Leave", "Weekoff"].indexOf(action) !== -1) {
+      undoToken = createUndoSnapshot(role, userEmail, action);
+    }
     if (action === "On Leave") {
       result = handleLeave(payload.reason, payload.startDate, payload.resumeDate, role, userEmail);
     } else if (action === "Weekoff") {
@@ -133,7 +151,7 @@ function doPost(e) {
       result = handleAction(action, userEmail);
     }
 
-    return buildJSONResponse({ status: "success", message: result });
+    return buildJSONResponse({ status: "success", message: result, undoToken: undoToken });
   } catch (err) {
     // Full diagnostics returned to the client - remove `stack` once things are stable if you
     // don't want implementation details visible in the browser network tab.
@@ -185,7 +203,7 @@ function emptyEmpState() {
 }
 function emptyTeachState() {
   return { sessionStart: null, breakStart: null, currentSubject: "", currentStudent: "", openDailyRow: null,
-           rowStartTime: null, sessionAccumMins: 0,
+           rowStartTime: null, sessionAccumMins: 0, currentClassBreakRanges: [],
            // Set when leave is marked (handleLeave), read + cleared when the teacher resumes
            // (handleTeacherAction, On Leave -> Active branch) so we can write a "returned from
            // leave" remark instead of silently losing that context.
@@ -202,6 +220,7 @@ function applyRollover(state, now, isTeacher) {
   if (dayChanged) {
     state.todayDate = td;
     state.todayBreakRanges = [];
+    if (isTeacher) state.currentClassBreakRanges = [];
     if (isTeacher) { state.todayClassMins = 0; state.todayClassCount = 0; state.latestClassInfo = "No Class Today"; }
     else { state.todayWorkedMins = 0; state.todayBreakMins = 0; state.firstLoginToday = ""; state.lastLogoutToday = ""; state.remarksToday = ""; }
   }
@@ -229,6 +248,7 @@ function getUserRoles(userEmail) {
   var empSheet = ss.getSheetByName("Regular Status");
   if (empSheet) {
     var d = empSheet.getDataRange().getValues();
+    validateRosterEmails("Regular Status", d);
     for (var i = 1; i < d.length; i++) {
       if (d[i][0] && d[i][0].toString().toLowerCase().trim() === userEmail) { roles.isEmp = true; break; }
     }
@@ -236,6 +256,7 @@ function getUserRoles(userEmail) {
   var teachSheet = ss.getSheetByName("Teacher Status");
   if (teachSheet) {
     var d2 = teachSheet.getDataRange().getValues();
+    validateRosterEmails("Teacher Status", d2);
     for (var i = 1; i < d2.length; i++) {
       if (d2[i][0] && d2[i][0].toString().toLowerCase().trim() === userEmail) { roles.isTeach = true; break; }
     }
@@ -243,12 +264,44 @@ function getUserRoles(userEmail) {
   return roles;
 }
 
+function validateRosterEmails(sheetName, rows) {
+  var seen = {};
+  for (var i = 1; i < rows.length; i++) {
+    var original = rows[i][0] === null || rows[i][0] === undefined ? "" : String(rows[i][0]);
+    var name = rows[i][1] || "";
+    if (!original && !name) continue;
+    var suggested = original.trim().toLowerCase().replace(/\s+/g, "");
+    var issues = [];
+
+    if (!original) issues.push("empty email field");
+    if (original !== original.trim()) issues.push("leading/trailing spaces");
+    if (/[A-Z]/.test(original)) issues.push("uppercase characters");
+    if (original && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(original.trim())) issues.push("invalid email format");
+    if (suggested) {
+      if (seen[suggested]) issues.push("duplicate email entry; first seen on row " + seen[suggested]);
+      else seen[suggested] = i + 1;
+    }
+
+    if (issues.length) {
+      Logger.log([
+        "WARNING: Invalid email formatting detected.",
+        "Sheet: " + sheetName,
+        "Row: " + (i + 1),
+        "Name: " + name,
+        "Original Email: " + original,
+        "Suggested Email: " + suggested,
+        "Issues: " + issues.join(", ")
+      ].join("\n"));
+    }
+  }
+}
+
 // --- LEAVE EXPIRY (shared by both rosters) ---
 
 // If someone is "On Leave" and their stored LeaveEndDate has passed, flip them back to
 // "Offline" so the dashboard doesn't show them on leave forever. Returns true if it changed
 // anything (caller uses this to know whether to re-read currentStatus).
-function expireLeaveIfDue(sheet, rowIndex, currentStatus, leaveEndCell, now) {
+function expireLeaveIfDue(sheet, rowIndex, currentStatus, leaveEndCell, now, state) {
   if (currentStatus !== "On Leave") return false;
   if (!leaveEndCell) return false;
   var endDate = (leaveEndCell instanceof Date) ? leaveEndCell : new Date(leaveEndCell);
@@ -257,6 +310,7 @@ function expireLeaveIfDue(sheet, rowIndex, currentStatus, leaveEndCell, now) {
 
   sheet.getRange(rowIndex, 3).setValue("Offline");
   sheet.getRange(rowIndex, 5).clearContent();
+  if (state) state.leaveCompletedNormally = true;
   return true;
 }
 
@@ -281,7 +335,7 @@ function handleAction(action, userEmail) {
         currentStatus = data[i][2] || "Offline";
         state = parseState(data[i][5], emptyEmpState());
 
-        if (expireLeaveIfDue(statusSheet, userRow, currentStatus, data[i][4], now)) {
+        if (expireLeaveIfDue(statusSheet, userRow, currentStatus, data[i][4], now, state)) {
           currentStatus = "Offline";
         }
         break;
@@ -298,6 +352,10 @@ function handleAction(action, userEmail) {
 
     if (action === "Active") {
       if (!state.firstLoginToday) state.firstLoginToday = fmt(now, "HH:mm");
+      if (state.leaveCompletedNormally) {
+        state.remarksToday = "Returned from leave (completed)";
+        state.leaveCompletedNormally = false;
+      }
       if (currentStatus === "On Break" && state.breakStart) {
         var brStart = new Date(state.breakStart);
         var brMins = Math.round((now - brStart) / 60000);
@@ -337,6 +395,11 @@ function handleAction(action, userEmail) {
 
     syncEmpDaily(userName, state, now);
     syncEmpMonthly(userName, state, now);
+    if (action === "Active" && currentStatus === "Offline") {
+      pushAdminNotification(userName, "logged in.", "emp", "Login", now);
+    } else if (action === "Offline") {
+      pushAdminNotification(userName, "logged out.", "emp", "Logout", now);
+    }
     invalidateDashboardCache();
     return "Success: " + action;
   } finally {
@@ -370,7 +433,7 @@ function handleLeave(reason, startDateRaw, resumeDateRaw, role, userEmail) {
         currentStatus = data[i][2] || "Offline";
         state = parseState(data[i][5], role === 'emp' ? emptyEmpState() : emptyTeachState());
 
-        if (expireLeaveIfDue(statusSheet, userRow, currentStatus, data[i][4], now)) {
+        if (expireLeaveIfDue(statusSheet, userRow, currentStatus, data[i][4], now, state)) {
           currentStatus = "Offline";
         }
         break;
@@ -478,7 +541,7 @@ function handleTeacherAction(action, subject, student, userEmail) {
         currentStatus = data[i][2] || "Offline";
         state = parseState(data[i][5], emptyTeachState());
 
-        if (expireLeaveIfDue(statusSheet, userRow, currentStatus, data[i][4], now)) {
+        if (expireLeaveIfDue(statusSheet, userRow, currentStatus, data[i][4], now, state)) {
           currentStatus = "Offline";
         }
         break;
@@ -498,7 +561,10 @@ function handleTeacherAction(action, subject, student, userEmail) {
     if (action === "Active") {
       if (currentStatus === "On Break" && state.breakStart) {
         var brStart = new Date(state.breakStart);
-        state.todayBreakRanges.push(fmt(brStart, "HH:mm") + "-" + fmt(now, "HH:mm"));
+        var breakRange = fmt(brStart, "HH:mm") + "-" + fmt(now, "HH:mm");
+        state.todayBreakRanges.push(breakRange);
+        state.currentClassBreakRanges = state.currentClassBreakRanges || [];
+        state.currentClassBreakRanges.push(breakRange);
         state.breakStart = null;
       }
       state.sessionStart = now.toISOString();
@@ -521,10 +587,14 @@ function handleTeacherAction(action, subject, student, userEmail) {
         state.weekClassCount += 1;
         state.monthClassCount += 1;
         state.sessionAccumMins = 0;
+        state.currentClassBreakRanges = [];
         state.rowStartTime = now.toISOString();
 
         var returnRemark = "";
-        if (currentStatus === "On Leave" && state.onLeaveStart) {
+        if (state.leaveCompletedNormally) {
+          returnRemark = "Returned from leave (completed)";
+          state.leaveCompletedNormally = false;
+        } else if (currentStatus === "On Leave" && state.onLeaveStart) {
           var leaveStart = new Date(state.onLeaveStart);
           var daysTaken = Math.max(1, Math.round((now - leaveStart) / (24 * 60 * 60 * 1000)));
           var early = daysTaken < state.onLeaveDays;
@@ -557,6 +627,7 @@ function handleTeacherAction(action, subject, student, userEmail) {
         state.openDailyRow = null;
         state.rowStartTime = null;
         state.sessionAccumMins = 0;
+        state.currentClassBreakRanges = [];
       } else {
         state.breakStart = now.toISOString();
         // Keep the row open but show progress-so-far, so it never looks like two rows for one class.
@@ -570,6 +641,11 @@ function handleTeacherAction(action, subject, student, userEmail) {
     statusSheet.getRange(userRow, 6).setValue(JSON.stringify(state));
 
     syncTeacherMonthly(userName, state, now);
+    if (action === "Active" && (currentStatus === "Offline" || currentStatus === "On Leave")) {
+      pushAdminNotification(userName, "logged in.", "teach", "Login", now);
+    } else if (action === "Offline") {
+      pushAdminNotification(userName, "logged out.", "teach", "Logout", now);
+    }
     invalidateDashboardCache();
     return "Success: " + action;
   } finally {
@@ -599,23 +675,51 @@ function getLiveDashboard() {
 
   var sheetEmp = ss.getSheetByName("Regular Status");
   if (sheetEmp && sheetEmp.getLastRow() >= 2) {
-    var dataEmp = sheetEmp.getRange(2, 1, sheetEmp.getLastRow() - 1, 5).getValues();
+    var dataEmp = sheetEmp.getRange(2, 1, sheetEmp.getLastRow() - 1, 6).getValues();
+    validateRosterEmails("Regular Status", [["Email", "Name"]].concat(dataEmp));
     for (var i = 0; i < dataEmp.length; i++) {
       if (dataEmp[i][1]) {
         var status = dataEmp[i][2] || "Offline";
-        if (expireLeaveIfDue(sheetEmp, i + 2, status, dataEmp[i][4], now)) status = "Offline";
-        dashboard.push({ name: dataEmp[i][1], status: status, email: dataEmp[i][0].toString().toLowerCase().trim(), role: 'emp' });
+        var empState = parseState(dataEmp[i][5], emptyEmpState());
+        if (expireLeaveIfDue(sheetEmp, i + 2, status, dataEmp[i][4], now, empState)) {
+          status = "Offline";
+          sheetEmp.getRange(i + 2, 6).setValue(JSON.stringify(empState));
+        }
+        dashboard.push({
+          name: dataEmp[i][1],
+          status: status,
+          email: dataEmp[i][0].toString().toLowerCase().trim(),
+          role: 'emp',
+          leaveReason: empState.onLeaveReason || "",
+          leaveStart: empState.onLeaveStart || "",
+          leaveResume: empState.onLeaveResume || "",
+          leaveEnd: dataEmp[i][4] ? new Date(dataEmp[i][4]).toISOString() : ""
+        });
       }
     }
   }
   var sheetTeach = ss.getSheetByName("Teacher Status");
   if (sheetTeach && sheetTeach.getLastRow() >= 2) {
-    var dataTeach = sheetTeach.getRange(2, 1, sheetTeach.getLastRow() - 1, 5).getValues();
+    var dataTeach = sheetTeach.getRange(2, 1, sheetTeach.getLastRow() - 1, 6).getValues();
+    validateRosterEmails("Teacher Status", [["Email", "Name"]].concat(dataTeach));
     for (var i = 0; i < dataTeach.length; i++) {
       if (dataTeach[i][1]) {
         var statusT = dataTeach[i][2] || "Offline";
-        if (expireLeaveIfDue(sheetTeach, i + 2, statusT, dataTeach[i][4], now)) statusT = "Offline";
-        dashboard.push({ name: dataTeach[i][1], status: statusT, email: dataTeach[i][0].toString().toLowerCase().trim(), role: 'teach' });
+        var teachState = parseState(dataTeach[i][5], emptyTeachState());
+        if (expireLeaveIfDue(sheetTeach, i + 2, statusT, dataTeach[i][4], now, teachState)) {
+          statusT = "Offline";
+          sheetTeach.getRange(i + 2, 6).setValue(JSON.stringify(teachState));
+        }
+        dashboard.push({
+          name: dataTeach[i][1],
+          status: statusT,
+          email: dataTeach[i][0].toString().toLowerCase().trim(),
+          role: 'teach',
+          leaveReason: teachState.onLeaveReason || "",
+          leaveStart: teachState.onLeaveStart || "",
+          leaveResume: teachState.onLeaveResume || "",
+          leaveEnd: dataTeach[i][4] ? new Date(dataTeach[i][4]).toISOString() : ""
+        });
       }
     }
   }
@@ -624,6 +728,165 @@ function getLiveDashboard() {
   return annotateDashboardWithPending(dashboard);
 }
 function invalidateDashboardCache() { CacheService.getScriptCache().remove(DASHBOARD_CACHE_KEY); }
+
+// --- UNDO + DAILY SUMMARY ---
+
+function createUndoSnapshot(role, userEmail, action) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheetName = role === "teach" ? "Teacher Status" : "Regular Status";
+  var sheet = ss.getSheetByName(sheetName);
+  if (!sheet || sheet.getLastRow() < 2) return "";
+
+  var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 6).getValues();
+  for (var i = 0; i < data.length; i++) {
+    if (data[i][0] && data[i][0].toString().toLowerCase().trim() === userEmail) {
+      var token = Utilities.getUuid();
+      var snapshot = {
+        email: userEmail,
+        role: role,
+        action: action,
+        sheetName: sheetName,
+        row: i + 2,
+        values: data[i],
+        createdAt: new Date().getTime()
+      };
+      PropertiesService.getScriptProperties().setProperty(UNDO_PREFIX + token, JSON.stringify(snapshot));
+      return token;
+    }
+  }
+  return "";
+}
+
+function undoRecentAction(token, userEmail) {
+  if (!token) return "Undo window expired.";
+  var props = PropertiesService.getScriptProperties();
+  var key = UNDO_PREFIX + token;
+  var raw = props.getProperty(key);
+  if (!raw) return "Undo window expired.";
+
+  var snapshot = JSON.parse(raw);
+  props.deleteProperty(key);
+  if (snapshot.email !== userEmail) return "Undo is not available for this action.";
+  if (new Date().getTime() - Number(snapshot.createdAt || 0) > 10000) return "Undo window expired.";
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(snapshot.sheetName);
+  if (!sheet) return "Undo failed: roster sheet not found.";
+  sheet.getRange(snapshot.row, 1, 1, 6).setValues([snapshot.values]);
+
+  var name = snapshot.values[1];
+  var state = parseState(snapshot.values[5], snapshot.role === "teach" ? emptyTeachState() : emptyEmpState());
+  var now = new Date();
+  if (snapshot.role === "teach") {
+    syncTeacherMonthly(name, state, now);
+  } else {
+    syncEmpDaily(name, state, now);
+    syncEmpMonthly(name, state, now);
+  }
+  invalidateDashboardCache();
+  return "Action undone.";
+}
+
+function buildDashboardStats(dashboard) {
+  var stats = {
+    emp: { total: 0, active: 0, breakCount: 0, leave: 0, offline: 0 },
+    teach: { total: 0, active: 0, breakCount: 0, leave: 0, offline: 0 },
+    empLeaveNames: [],
+    teachLeaveNames: []
+  };
+  dashboard.forEach(function (u) {
+    var bucket = u.role === "teach" ? stats.teach : stats.emp;
+    bucket.total++;
+    if (u.status === "Active") bucket.active++;
+    else if (u.status === "On Break") bucket.breakCount++;
+    else if (u.status === "On Leave") {
+      bucket.leave++;
+      if (u.role === "teach") stats.teachLeaveNames.push(u.name);
+      else stats.empLeaveNames.push(u.name);
+    } else bucket.offline++;
+  });
+  return stats;
+}
+
+function getTodayLoginLogoutCounts() {
+  var notes = getQueueObject(ADMIN_NOTIF_KEY);
+  var today = todayStr(new Date());
+  var counts = { login: 0, logout: 0 };
+  notes.forEach(function (n) {
+    if (!n.createdAt) return;
+    if (todayStr(new Date(n.createdAt)) !== today) return;
+    if (n.eventType === "Login") counts.login++;
+    if (n.eventType === "Logout") counts.logout++;
+  });
+  return counts;
+}
+
+function getTeacherTodayTotals() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(TEACH_MONTHLY);
+  var totals = { classes: 0, mins: 0 };
+  if (!sheet || sheet.getLastRow() < 3) return totals;
+  var today = todayLong(new Date());
+  var rows = sheet.getRange(3, 1, sheet.getLastRow() - 2, TEACH_MONTHLY_HEADERS.length).getValues();
+  rows.forEach(function (r) {
+    if (cellToLongDateLabel(r[1]) !== today) return;
+    totals.classes += Number(r[2] || 0);
+    totals.mins += Number(r[3] || 0);
+  });
+  return totals;
+}
+
+function sendDailySummaryEmail() {
+  var dashboard = getLiveDashboard();
+  var stats = buildDashboardStats(dashboard);
+  var attendance = getTodayLoginLogoutCounts();
+  var teaching = getTeacherTodayTotals();
+  var leaveNames = stats.empLeaveNames.concat(stats.teachLeaveNames);
+  var body = [
+    "Daily Operations Summary",
+    "",
+    "Date: " + todayLong(new Date()),
+    "",
+    "Employees",
+    "Total: " + stats.emp.total,
+    "Active: " + stats.emp.active,
+    "Break: " + stats.emp.breakCount,
+    "Leave: " + stats.emp.leave,
+    "Offline: " + stats.emp.offline,
+    "",
+    "Teachers",
+    "Total: " + stats.teach.total,
+    "Active: " + stats.teach.active,
+    "Break: " + stats.teach.breakCount,
+    "Leave: " + stats.teach.leave,
+    "Offline: " + stats.teach.offline,
+    "Classes Conducted: " + teaching.classes,
+    "Teaching Hours: " + round2(teaching.mins / 60),
+    "",
+    "Attendance",
+    "Total Login Count: " + attendance.login,
+    "Total Logout Count: " + attendance.logout,
+    "",
+    "People on Leave",
+    leaveNames.length ? leaveNames.join("\n") : "None",
+    "",
+    "Generated Automatically by AEZ Live"
+  ].join("\n");
+
+  MailApp.sendEmail(CEO_EMAIL, "AEZ Live Daily Operations Summary - " + todayStr(new Date()), body);
+  return "Daily summary sent to " + CEO_EMAIL + ".";
+}
+
+function installDailySummaryTrigger() {
+  var triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction && triggers[i].getHandlerFunction() === "sendDailySummaryEmail") {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  ScriptApp.newTrigger("sendDailySummaryEmail").timeBased().everyDays(1).atHour(23).nearMinute(50).create();
+  return "Daily summary trigger installed for around 11:50 PM.";
+}
 
 // --- ADMIN APPROVAL QUEUE ---
 
@@ -663,10 +926,20 @@ function getAdminNotifications(lastId) {
   return notifications.filter(function (n) { return Number(n.id || 0) > lastId; });
 }
 
-function pushAdminNotification(name, message) {
+function pushAdminNotification(name, message, role, eventType, when) {
   var notifications = getQueueObject(ADMIN_NOTIF_KEY);
   var nextId = notifications.length ? Number(notifications[notifications.length - 1].id || 0) + 1 : 1;
-  notifications.push({ id: nextId, name: name, action: message, message: message, createdAt: new Date().toISOString() });
+  var createdAt = when || new Date();
+  notifications.push({
+    id: nextId,
+    name: name,
+    role: role || "",
+    eventType: eventType || "",
+    action: message,
+    message: message,
+    createdAt: createdAt.toISOString(),
+    timestamp: fmt(createdAt, "hh:mm a")
+  });
   if (notifications.length > 50) notifications = notifications.slice(notifications.length - 50);
   setQueueObject(ADMIN_NOTIF_KEY, notifications);
 }
@@ -731,8 +1004,7 @@ function approveEarlyResume(req) {
       var row = i + 2;
       var name = data[i][1];
       var state = parseState(data[i][5], req.role === "teach" ? emptyTeachState() : emptyEmpState());
-      var remark = "Admin approved early return from leave on " + fmt(now, "d MMM, HH:mm") +
-        " (leave reason: " + (state.onLeaveReason || req.reason || "not specified") + ").";
+      var remark = "Returned from leave (admin-approved early return)";
 
       if (req.role === "teach") {
         state.onLeaveReason = ""; state.onLeaveDays = 0; state.onLeaveStart = null; state.onLeaveResume = null;
@@ -740,7 +1012,7 @@ function approveEarlyResume(req) {
         sheet.getRange(row, 4).setValue(now);
         sheet.getRange(row, 5).clearContent();
         sheet.getRange(row, 6).setValue(JSON.stringify(state));
-        appendTeacherLeaveRow(name, now, "Early resume approved by admin", 0, state);
+        appendTeacherLeaveRow(name, now, "Returned from leave (admin-approved early return)", 0, state);
         syncTeacherMonthly(name, state, now);
         return "Teacher resume approved. They can start class now.";
       }
@@ -773,7 +1045,7 @@ var EMP_MONTHLY_HEADERS = ["EMPLOYEE", "TTL BREAK (MONTH) in hrs", "TTL BREAK (T
 
 // Daily = the raw session-by-session log: what class, with whom, when, for how long.
 var TEACH_DAILY_HEADERS = ["DATE / DAY", "TEACHER", "SUBJECT", "STUDENT", "SESSION TIME",
-                           "CLASS DURATION (MINS)", "BREAK TIMES (TODAY)", "REMARKS"];
+                           "CLASS DURATION (MINS)", "BREAK TIMES (THIS CLASS)", "REMARKS"];
 // Monthly = one continuously-updated summary row per teacher: counts + totals at day/week/month level.
 var TEACH_MONTHLY_HEADERS = ["TEACHER", "DATE / DAY", "CLASSES TODAY", "CLASS MINS TODAY",
                              "CLASSES THIS WEEK", "CLASS MINS THIS WEEK", "CLASSES THIS MONTH",
@@ -807,7 +1079,7 @@ function getOrCreateTrackerSheet(name, headers) {
 function migrateHeaderWidth(sheet, headers) {
   var existingHeaderRow = sheet.getRange(2, 1, 1, headers.length).getValues()[0];
   for (var i = 0; i < headers.length; i++) {
-    if (!existingHeaderRow[i] || existingHeaderRow[i].toString().trim() === "") {
+    if (!existingHeaderRow[i] || existingHeaderRow[i].toString().trim() !== headers[i]) {
       sheet.getRange(2, i + 1).setValue(headers[i]).setFontWeight("bold").setBackground("#F1F5F9");
     }
   }
@@ -912,8 +1184,8 @@ function appendTeacherLeaveRow(name, now, reason, numDays, state) {
   applyTeacherBlockFormatting(sheet, rowIndex, name, "#FEE2E2");
 
   rowRange.setValues([[
-    todayLong(now), name, "On Leave", reason + " (" + numDays + " Day/s)", "-", 0,
-    state.todayBreakRanges.join(", "), ""
+    todayLong(now), name, "", "", "-", 0,
+    "", reason + " (" + numDays + " Day/s)"
   ]]);
   sheet.getRange(rowIndex, 1).setNumberFormat("@");
 }
@@ -946,10 +1218,10 @@ function teacherColor(name) {
 var BLOCK_SIDE_COLOR = "#94A3B8";
 var BLOCK_EDGE_COLOR = "#0D9488";
 
-function applyTeacherBlockFormatting(sheet, rowIndex, name, bgColor) {
+function applyTeacherBlockFormatting(sheet, rowIndex, name, bgColor, isContinuation) {
   var rowRange = sheet.getRange(rowIndex, 1, 1, TEACH_DAILY_HEADERS.length);
   var prevName = rowIndex > 3 ? sheet.getRange(rowIndex - 1, 2).getValue() : null;
-  var isNewBlock = prevName === null || prevName !== name;
+  var isNewBlock = !isContinuation && (prevName === null || prevName !== name);
 
   rowRange.setBorder(isNewBlock, true, null, true, null, null, BLOCK_EDGE_COLOR, SpreadsheetApp.BorderStyle.SOLID_MEDIUM);
   rowRange.setBorder(null, null, null, null, null, null, BLOCK_SIDE_COLOR, SpreadsheetApp.BorderStyle.SOLID); // thin sides layered under
@@ -963,14 +1235,56 @@ function applyTeacherBlockFormatting(sheet, rowIndex, name, bgColor) {
 
 function appendTeacherDailyRow(name, state, now, remark) {
   var sheet = getOrCreateTrackerSheet(TEACH_DAILY, TEACH_DAILY_HEADERS);
-  var rowIndex = sheet.getLastRow() + 1;
-  var rowRange = sheet.getRange(rowIndex, 1, 1, TEACH_DAILY_HEADERS.length);
+  var todayLbl = todayLong(now);
+  var lastRow = Math.max(sheet.getLastRow(), 2);
+  var rowIndex = lastRow + 1;
+  var isContinuation = false;
 
-  applyTeacherBlockFormatting(sheet, rowIndex, name, teacherColor(name));
+  if (lastRow >= 3) {
+    var rows = sheet.getRange(3, 1, lastRow - 2, TEACH_DAILY_HEADERS.length).getValues();
+    var activeDate = "";
+    var activeTeacher = "";
+    var insertAfter = -1;
+
+    for (var i = 0; i < rows.length; i++) {
+      var rowDate = cellToLongDateLabel(rows[i][0]);
+      var rowTeacher = String(rows[i][1]).trim();
+
+      if (rowDate) activeDate = rowDate;
+      if (rowTeacher) activeTeacher = rowTeacher;
+
+      if (activeDate === todayLbl && activeTeacher === name) {
+        insertAfter = i + 3;
+      }
+    }
+
+    if (insertAfter !== -1) {
+      rowIndex = insertAfter + 1;
+      sheet.insertRowBefore(rowIndex);
+      isContinuation = true;
+
+      var statusSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Teacher Status");
+      if (statusSheet && statusSheet.getLastRow() >= 2) {
+        var statusRows = statusSheet.getRange(2, 1, statusSheet.getLastRow() - 1, 6).getValues();
+        for (var s = 0; s < statusRows.length; s++) {
+          var teacherState = parseState(statusRows[s][5], emptyTeachState());
+          if (teacherState.openDailyRow && teacherState.openDailyRow >= rowIndex) {
+            teacherState.openDailyRow += 1;
+            statusSheet.getRange(s + 2, 6).setValue(JSON.stringify(teacherState));
+          }
+        }
+      }
+    }
+  }
+
+  var rowRange = sheet.getRange(rowIndex, 1, 1, TEACH_DAILY_HEADERS.length);
+  applyTeacherBlockFormatting(sheet, rowIndex, name, teacherColor(name), isContinuation);
 
   rowRange.setValues([[
-    todayLong(now), name, state.currentSubject || "-", state.currentStudent || "-",
-    fmt(now, "HH:mm") + " - …", 0, state.todayBreakRanges.join(", "), remark || ""
+    isContinuation ? "" : todayLbl,
+    isContinuation ? "" : name,
+    state.currentSubject || "-", state.currentStudent || "-",
+    fmt(now, "HH:mm") + " - ...", 0, (state.currentClassBreakRanges || []).join(", "), remark || ""
   ]]);
   sheet.getRange(rowIndex, 1).setNumberFormat("@");
   return rowIndex;
@@ -982,12 +1296,12 @@ function updateOpenTeacherDailyRow(rowIndex, state, now, stillOpen) {
   if (!rowIndex) return;
   var sheet = getOrCreateTrackerSheet(TEACH_DAILY, TEACH_DAILY_HEADERS);
   var startTime = state.rowStartTime ? new Date(state.rowStartTime) : now;
-  var sessionLabel = fmt(startTime, "HH:mm") + " - " + (stillOpen ? "…" : fmt(now, "HH:mm"));
+  var sessionLabel = fmt(startTime, "HH:mm") + " - " + (stillOpen ? "..." : fmt(now, "HH:mm"));
   sheet.getRange(rowIndex, 3).setValue(state.currentSubject || "-");
   sheet.getRange(rowIndex, 4).setValue(state.currentStudent || "-");
   sheet.getRange(rowIndex, 5).setValue(sessionLabel);
   sheet.getRange(rowIndex, 6).setValue(state.sessionAccumMins || 0);
-  sheet.getRange(rowIndex, 7).setValue(state.todayBreakRanges.join(", "));
+  sheet.getRange(rowIndex, 7).setValue((state.currentClassBreakRanges || []).join(", "));
 }
 
 function closeTeacherDailyRow(rowIndex, rowStartIso, now, totalMins, state) {
@@ -996,7 +1310,7 @@ function closeTeacherDailyRow(rowIndex, rowStartIso, now, totalMins, state) {
   var startTime = rowStartIso ? new Date(rowStartIso) : now;
   sheet.getRange(rowIndex, 5).setValue(fmt(startTime, "HH:mm") + " - " + fmt(now, "HH:mm")); // SESSION TIME
   sheet.getRange(rowIndex, 6).setValue(totalMins);                                            // CLASS DURATION (MINS), full class incl. breaks
-  sheet.getRange(rowIndex, 7).setValue(state.todayBreakRanges.join(", "));                     // BREAK TIMES (TODAY)
+  sheet.getRange(rowIndex, 7).setValue((state.currentClassBreakRanges || []).join(", "));        // BREAK TIMES FOR THIS CLASS
 }
 
 function syncTeacherMonthly(name, state, now) {
@@ -1084,10 +1398,12 @@ function onEdit(e) {
           sheet.getRange(r, 1, 1, headers.length).setBackground(null);
         }
       } else if (sheetName === TEACH_DAILY) {
-        var subjectVal = sheet.getRange(r, 3).getValue();  // "On Leave" for leave rows
-        var reasonVal = sheet.getRange(r, 4).getValue();   // leave reason lives here
-        var isLeaveRow = String(subjectVal).trim() === "On Leave";
-        var reasonCleared = !reasonVal || reasonVal.toString().trim() === "";
+        var subjectVal = sheet.getRange(r, 3).getValue();
+        var studentVal = sheet.getRange(r, 4).getValue();
+        var sessionVal = sheet.getRange(r, 5).getValue();
+        var remarksVal = sheet.getRange(r, headers.length).getValue();
+        var isLeaveRow = !subjectVal && !studentVal && String(sessionVal).trim() === "-";
+        var reasonCleared = !remarksVal || remarksVal.toString().trim() === "";
         if (isLeaveRow && reasonCleared) {
           sheet.getRange(r, 1, 1, headers.length).setBackground(null);
         }
@@ -1116,9 +1432,8 @@ function refreshAllRollovers() {
       var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 6).getValues();
       for (var i = 0; i < data.length; i++) {
         var status = data[i][2] || "Offline";
-        if (expireLeaveIfDue(sheet, i + 2, status, data[i][4], now)) status = "Offline";
-
         var state = parseState(data[i][5], isTeacher ? emptyTeachState() : emptyEmpState());
+        if (expireLeaveIfDue(sheet, i + 2, status, data[i][4], now, state)) status = "Offline";
         applyRollover(state, now, isTeacher);
         sheet.getRange(i + 2, 6).setValue(JSON.stringify(state));
         if (!isTeacher) { syncEmpDaily(data[i][1], state, now); syncEmpMonthly(data[i][1], state, now); }
@@ -1144,3 +1459,7 @@ function debugTeacherAction() {
   var testEmail = "PUT_A_REAL_TEACHER_EMAIL_HERE@gmail.com";
   Logger.log(handleTeacherAction("Active", "Test Subject", "Test Student", testEmail));
 }
+
+
+
+

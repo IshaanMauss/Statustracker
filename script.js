@@ -1,4 +1,4 @@
-// --- TOAST + MODAL ENGINE (replaces native confirm()/prompt()) ---
+﻿// --- TOAST + MODAL ENGINE (replaces native confirm()/prompt()) ---
 
 function showToast(text, type = "info", duration = 3500) {
     const stack = document.getElementById('toastStack');
@@ -93,6 +93,8 @@ let dashboardData = [];
 let adminRequests = [];
 let lastNotifId = 0;
 let resumeRequestPending = false;
+let undoTimer = null;
+let currentUndoToken = "";
 
 // Initialize App
 window.onload = async () => {
@@ -176,6 +178,7 @@ function showApp() {
     document.getElementById('loginScreen').classList.add('hidden');
     document.getElementById('appScreen').classList.remove('hidden');
     document.getElementById('userDisplay').innerText = currentUser;
+    bindDashboardTools();
     renderControls('Offline');
 
     if (currentUser === CEO_EMAIL) {
@@ -216,7 +219,7 @@ async function pollBackend() {
             if (json.notifications && json.notifications.length > 0) {
                 json.notifications.forEach(notif => {
                     if (notif.id > lastNotifId) {
-                        triggerSystemNotification(notif.name, notif.action || notif.message);
+                        triggerSystemNotification(notif);
                         lastNotifId = notif.id;
                     }
                 });
@@ -248,15 +251,38 @@ async function fetchDashboard() {
     }
 }
 
-function triggerSystemNotification(name, action) {
+function triggerSystemNotification(notifOrName, legacyAction) {
     if (Notification.permission === "granted") {
         playBeep();
-        new Notification("Resume approval needed", {
-            body: `${name} ${action}`,
+        const notif = typeof notifOrName === "object"
+            ? notifOrName
+            : { name: notifOrName, action: legacyAction };
+        const name = notif.name || "AEZ Live";
+        const action = notif.action || notif.message || "";
+        const isStatusEvent = /logged in|logged out/i.test(action || "");
+        const roleLabel = notif.role === "teach" ? "Educator" : (notif.role === "emp" ? "Employee" : "");
+        const statusLabel = notif.eventType === "Login" ? "Logged In" : (notif.eventType === "Logout" ? "Logged Out" : action);
+        const body = isStatusEvent
+            ? `Name: ${name}\nRole: ${roleLabel}\nTime: ${notif.timestamp || ""}\nStatus: ${statusLabel}`
+            : `${name} ${action}`;
+        new Notification(isStatusEvent ? "AEZ Live status update" : "Resume approval needed", {
+            body,
             icon: "https://cdn-icons-png.flaticon.com/512/1828/1828506.png",
-            requireInteraction: true
+            requireInteraction: !isStatusEvent
         });
     }
+}
+
+function bindDashboardTools() {
+    const search = document.getElementById('dashboardSearch');
+    const status = document.getElementById('statusFilter');
+    const leaveView = document.getElementById('leaveViewFilter');
+    [search, status, leaveView].forEach(el => {
+        if (!el || el.dataset.bound === "1") return;
+        el.dataset.bound = "1";
+        el.addEventListener('input', renderDashboard);
+        el.addEventListener('change', renderDashboard);
+    });
 }
 
 function playBeep() {
@@ -311,6 +337,7 @@ async function sendAction(action, extraParams = {}, options = {}) {
         if (json.status === "success") {
             showToast(json.message, "success");
             if (options.localStatus) updateMyStatusLocal(options.localStatus);
+            if (json.undoToken && !options.skipUndo) showUndoToast(json.message, json.undoToken);
         } else {
             showToast(json.message, "error");
         }
@@ -333,6 +360,38 @@ async function sendAction(action, extraParams = {}, options = {}) {
     }
 }
 
+function showUndoToast(message, undoToken) {
+    currentUndoToken = undoToken;
+    if (undoTimer) clearInterval(undoTimer);
+    const stack = document.getElementById('toastStack');
+    const el = document.createElement('div');
+    let remaining = 10;
+    el.className = "toast success undo-toast";
+    el.innerHTML = `<span>${escapeHtml(message)}</span><button type="button">Undo <b>${remaining}</b></button>`;
+    stack.appendChild(el);
+    requestAnimationFrame(() => el.classList.add('show'));
+
+    const btn = el.querySelector('button');
+    const count = el.querySelector('b');
+    btn.onclick = async () => {
+        btn.disabled = true;
+        await sendAction("Undo Action", { undoToken }, { fast: false, skipUndo: true });
+        el.classList.remove('show');
+        setTimeout(() => el.remove(), 200);
+    };
+
+    undoTimer = setInterval(() => {
+        remaining -= 1;
+        if (count) count.innerText = remaining;
+        if (remaining <= 0) {
+            clearInterval(undoTimer);
+            if (currentUndoToken === undoToken) currentUndoToken = "";
+            el.classList.remove('show');
+            setTimeout(() => el.remove(), 200);
+        }
+    }, 1000);
+}
+
 function switchTab(tab) {
     currentRole = tab;
     const tabEmp = document.getElementById('tabEmp');
@@ -350,66 +409,169 @@ function switchTab(tab) {
 
 function renderDashboard() {
     const list = document.getElementById('dashboardList');
+    const analytics = document.getElementById('analyticsStrip');
+    const searchTerm = (document.getElementById('dashboardSearch')?.value || "").trim().toLowerCase();
+    const statusFilter = document.getElementById('statusFilter')?.value || "all";
     let html = '';
     let myCurrentStatus = 'Offline';
     let amIInThisRole = false;
+    const stats = { active: 0, break: 0, leave: 0, total: 0 };
 
-    dashboardData.forEach(user => {
+    const roleUsers = dashboardData.filter(user => user.role === currentRole);
+    roleUsers.forEach(user => {
         if (user.email === currentUser && user.role === currentRole) {
             myCurrentStatus = user.status;
             amIInThisRole = true;
             resumeRequestPending = user.status === "On Leave" ? !!user.pendingResume : false;
         }
 
-        if (user.role === currentRole) {
-            let badgeColor = "bg-slate-100 text-slate-600";
-            if (user.status === "Active") badgeColor = "bg-emerald-100 text-emerald-700";
-            else if (user.status === "On Break") badgeColor = "bg-amber-100 text-amber-700";
-            else if (user.status === "On Leave") badgeColor = "bg-red-100 text-red-700";
-            else if (user.status === "Weekoff") badgeColor = "bg-sky-100 text-sky-700";
-
-            html += `
-            <div class="flex justify-between items-center py-2 border-b border-slate-100 last:border-0">
-                <span class="font-medium text-sm text-slate-700">${user.name}</span>
-                <span class="px-3 py-1 rounded-full text-[10px] font-bold uppercase tracking-wide ${badgeColor}">${user.status}</span>
-            </div>`;
-        }
+        stats.total += 1;
+        if (user.status === "Active") stats.active += 1;
+        else if (user.status === "On Break") stats.break += 1;
+        else if (user.status === "On Leave") stats.leave += 1;
     });
 
+    roleUsers
+        .filter(user => !searchTerm || `${user.name} ${user.email}`.toLowerCase().includes(searchTerm))
+        .filter(user => statusFilter === "all" || user.status === statusFilter)
+        .forEach(user => {
+        let badgeColor = "bg-slate-100 text-slate-600";
+        let statusClass = "offline";
+        if (user.status === "Active") { badgeColor = "bg-emerald-100 text-emerald-700"; statusClass = "active"; }
+        else if (user.status === "On Break") { badgeColor = "bg-amber-100 text-amber-700"; statusClass = "break"; }
+        else if (user.status === "On Leave") { badgeColor = "bg-red-100 text-red-700"; statusClass = "leave"; }
+        else if (user.status === "Weekoff") { badgeColor = "bg-sky-100 text-sky-700"; statusClass = "weekoff"; }
+
+        html += `
+            <div class="dashboard-row ${statusClass}">
+                <span class="dashboard-name">${escapeHtml(user.name)}</span>
+                <span class="px-3 py-1 rounded-full text-[10px] font-bold uppercase tracking-wide ${badgeColor}">${user.status}</span>
+            </div>`;
+    });
+
+    if (analytics) {
+        analytics.innerHTML = `
+            <div class="analytics-card active"><span>Active</span><strong>${stats.active}</strong></div>
+            <div class="analytics-card break"><span>Break</span><strong>${stats.break}</strong></div>
+            <div class="analytics-card leave"><span>Leave</span><strong>${stats.leave}</strong></div>
+            <div class="analytics-card total"><span>Total ${currentRole === 'teach' ? 'Educators' : 'Employees'}</span><strong>${stats.total}</strong></div>
+        `;
+    }
+    renderLeaveCalendar();
     list.innerHTML = html || `<p class="text-xs text-slate-400 text-center py-4">No data found</p>`;
 
     if (!amIInThisRole && dashboardData.length > 0) renderControls('UNAUTHORIZED');
     else renderControls(myCurrentStatus);
 }
 
+function escapeHtml(value) {
+    return String(value || "").replace(/[&<>"']/g, ch => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[ch]));
+}
+
+function parseLeaveDate(value) {
+    if (!value) return null;
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function leaveBucket(user) {
+    const now = new Date();
+    const start = parseLeaveDate(user.leaveStart);
+    const end = parseLeaveDate(user.leaveEnd || user.leaveResume);
+    if (user.status === "On Leave") return "current";
+    if (start && start > now) return "upcoming";
+    if (end && end < now) return "completed";
+    return "current";
+}
+
+function renderLeaveCalendar() {
+    const calendar = document.getElementById('leaveCalendar');
+    if (!calendar) return;
+    const view = document.getElementById('leaveViewFilter')?.value || "today";
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const endOfToday = new Date(startOfToday.getTime() + 86400000 - 1);
+    const endOfWeek = new Date(startOfToday.getTime() + 7 * 86400000 - 1);
+    const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
+
+    const leaveUsers = dashboardData
+        .filter(user => user.role === currentRole)
+        .filter(user => user.leaveStart || user.status === "On Leave")
+        .filter(user => {
+            const start = parseLeaveDate(user.leaveStart) || startOfToday;
+            const end = parseLeaveDate(user.leaveEnd || user.leaveResume) || endOfToday;
+            if (view === "today") return start <= endOfToday && end >= startOfToday;
+            if (view === "week") return start <= endOfWeek && end >= startOfToday;
+            return start <= endOfMonth && end >= new Date(now.getFullYear(), now.getMonth(), 1);
+        });
+
+    if (!leaveUsers.length) {
+        calendar.innerHTML = `
+            <div class="leave-section-head">
+                <span>${leaveViewLabel(view)}</span>
+                <strong>0</strong>
+            </div>
+            <p class="leave-empty">No leave entries for this view</p>`;
+        return;
+    }
+
+    calendar.innerHTML = `
+        <div class="leave-section-head">
+            <span>${leaveViewLabel(view)}</span>
+            <strong>${leaveUsers.length}</strong>
+        </div>
+        ${leaveUsers.map(user => {
+        const start = parseLeaveDate(user.leaveStart);
+        const end = parseLeaveDate(user.leaveEnd || user.leaveResume);
+        const bucket = leaveBucket(user);
+        return `
+            <div class="leave-item ${bucket}">
+                <div>
+                    <strong>${escapeHtml(user.name)}</strong>
+                    <span>${user.role === 'teach' ? 'Educator' : 'Employee'} · ${escapeHtml(user.status)}</span>
+                </div>
+                <p>${start ? start.toLocaleDateString() : 'Today'} - ${end ? end.toLocaleDateString() : 'Open'} · ${escapeHtml(user.leaveReason || 'No reason added')}</p>
+            </div>
+        `;
+    }).join('')}`;
+}
+
+function leaveViewLabel(view) {
+    if (view === "week") return "Leave This Week";
+    if (view === "month") return "Leave This Month";
+    return "On Leave Today";
+}
+
 function renderControls(status) {
     const container = document.getElementById('controls');
     if (status === 'UNAUTHORIZED') {
-        container.innerHTML = `<button disabled class="w-full bg-slate-100 text-slate-400 py-3 rounded-xl font-semibold text-sm border border-slate-200">🚫 Unauthorized for this tab</button>`;
+        container.innerHTML = `<button disabled class="w-full bg-slate-100 text-slate-400 py-3 rounded-xl font-semibold text-sm border border-slate-200">ðŸš« Unauthorized for this tab</button>`;
         return;
     }
 
     const isTeach = currentRole === 'teach';
-    const activeLabel = isTeach ? "📚 Start Class" : "🚀 Login / Resume";
+    const activeLabel = isTeach ? "ðŸ“š Start Class" : "ðŸš€ Login / Resume";
     const activeFn = isTeach ? "triggerTeacherStart()" : "sendAction('Active')";
 
     let html = '';
     if (status === "Offline") {
         html = `<button onclick="${activeFn}" class="w-full bg-[#0D9488] hover:bg-[#0b7a70] text-white py-3 rounded-lg font-semibold text-sm">${activeLabel}</button>`;
     } else if (status === "On Break" || status === "On Leave") {
-        html = `<button onclick="${activeFn}" class="w-full bg-[#0D9488] hover:bg-[#0b7a70] text-white py-3 rounded-lg font-semibold text-sm">🚀 Resume Work</button>`;
+        html = `<button onclick="${activeFn}" class="w-full bg-[#0D9488] hover:bg-[#0b7a70] text-white py-3 rounded-lg font-semibold text-sm">ðŸš€ Resume Work</button>`;
     } else {
         // Employees get the confirm-dialog logout (Final vs Break); teachers get a plain
         // "Class Over" since there's no ambiguity about returning later in the same session.
         var logoutFn = isTeach ? "sendAction('Offline')" : "triggerEmpLogout()";
-        var logoutLabel = isTeach ? "🚪 Class Over / Logout" : "🚪 Logout";
+        var logoutLabel = isTeach ? "ðŸšª Class Over / Logout" : "ðŸšª Logout";
         html = `
-        <button onclick="sendAction('On Break')" class="w-full bg-slate-100 text-[#0b3d4f] hover:bg-slate-200 py-3 rounded-lg font-semibold text-sm">☕ Take a Break</button>
+        <button onclick="sendAction('On Break')" class="w-full bg-slate-100 text-[#0b3d4f] hover:bg-slate-200 py-3 rounded-lg font-semibold text-sm">â˜• Take a Break</button>
         <button onclick="${logoutFn}" class="w-full bg-red-50 text-red-600 hover:bg-red-100 py-3 rounded-lg font-semibold text-sm">${logoutLabel}</button>
         `;
     }
 
-    html += `<button onclick="triggerLeave()" class="w-full bg-white border border-slate-200 text-slate-500 hover:bg-slate-50 py-2.5 rounded-lg font-medium text-sm">📢 Mark Leave</button>`;
+    html += `<button onclick="triggerLeave()" class="w-full bg-white border border-slate-200 text-slate-500 hover:bg-slate-50 py-2.5 rounded-lg font-medium text-sm">ðŸ“¢ Mark Leave</button>`;
     container.innerHTML = html;
 }
 
@@ -417,7 +579,7 @@ function renderControls(status) {
 function triggerEmpLogout() {
     showConfirmModal({
         title: "Time to leave for the day?",
-        message: "Choose <strong>Final Logout</strong> if you're done for today, or <strong>Still Working</strong> if you'll be back — this puts you on a break instead so your work time stops counting.",
+        message: "Choose <strong>Final Logout</strong> if you're done for today, or <strong>Still Working</strong> if you'll be back â€” this puts you on a break instead so your work time stops counting.",
         okLabel: "Final Logout",
         cancelLabel: "Still Working",
         onOk: () => sendAction('Offline'),
@@ -472,7 +634,8 @@ function renderControls(status) {
             html += `<button onclick="requestResume()" class="w-full bg-[#0D9488] hover:bg-[#0b7a70] text-white py-3 rounded-lg font-semibold text-sm">Request Resume</button>`;
         }
     } else if (status === "On Break") {
-        html += `<button onclick="${activeFn}" class="w-full bg-[#0D9488] hover:bg-[#0b7a70] text-white py-3 rounded-lg font-semibold text-sm">Resume Work</button>`;
+        const resumeFn = isTeach ? "sendAction('Active')" : activeFn;
+        html += `<button onclick="${resumeFn}" class="w-full bg-[#0D9488] hover:bg-[#0b7a70] text-white py-3 rounded-lg font-semibold text-sm">Resume Work</button>`;
     } else {
         const logoutFn = isTeach ? "sendAction('Offline')" : "triggerEmpLogout()";
         const logoutLabel = isTeach ? "Class Over / Logout" : "Logout";
