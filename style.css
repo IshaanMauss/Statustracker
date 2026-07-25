@@ -240,6 +240,26 @@ button:disabled {
     overflow: hidden;
 }
 
+.modal-field input[type="file"] {
+    padding: 8px;
+    font-size: 13px;
+}
+
+.file-help {
+    margin-top: 6px;
+    color: var(--ink-soft);
+    font-size: 11px;
+    line-height: 1.3;
+}
+
+.file-error {
+    margin-top: 6px;
+    color: #dc2626;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.35;
+}
+
 .approval-item {
     min-width: 0;
 }
@@ -412,6 +432,21 @@ button:disabled {
 
 .leave-item p {
     margin-top: 3px;
+}
+
+.proof-link {
+    display: inline-flex;
+    align-items: center;
+    margin-top: 7px;
+    color: var(--brand);
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1.2;
+}
+
+.proof-link:hover {
+    color: var(--brand-dark);
+    text-decoration: underline;
 }
 
 .leave-empty {

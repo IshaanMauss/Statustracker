@@ -57,6 +57,9 @@ var EMP_DAILY = "Emp Daily Tracker";
 var EMP_MONTHLY = "Emp Monthly Tracker";
 var TEACH_DAILY = "Teacher Daily Tracker";
 var TEACH_MONTHLY = "Teacher Monthly Tracker";
+var LEAVE_RECORDS = "Leave Records";
+var LEAVE_PROOF_FOLDER = "AEZ Leave Proofs";
+var CLASS_SESSIONS = "ClassSessions";
 
 // --- API ENDPOINTS ---
 
@@ -129,6 +132,24 @@ function doPost(e) {
       return buildJSONResponse({ status: "success", message: undoMessage });
     }
 
+    if (action === "Extend Class Session") {
+      if (!roles.isTeach && !roles.isCEO) {
+        return buildJSONResponse({ status: "error", message: "Error: Educator access required." });
+      }
+      return buildJSONResponse({
+        status: "success",
+        message: extendClassSession(payload.classSessionId, userEmail)
+      });
+    }
+
+    if (action === "Upload Leave Proof") {
+      if (!(roles.isEmp || roles.isTeach || roles.isCEO)) {
+        return buildJSONResponse({ status: "error", message: "Error: Unauthorized upload." });
+      }
+      var proofUrl = uploadLeaveProof(payload.base64Data, payload.fileName, payload.mimeType, userEmail);
+      return buildJSONResponse({ status: "success", url: proofUrl });
+    }
+
     if (role === "teach" && !roles.isTeach && !roles.isCEO) {
       return buildJSONResponse({ status: "error", message: "Error: '" + userEmail + "' not found in Teacher Status. Check the email is added there exactly (lowercase, no spaces)." });
     }
@@ -142,7 +163,7 @@ function doPost(e) {
       undoToken = createUndoSnapshot(role, userEmail, action);
     }
     if (action === "On Leave") {
-      result = handleLeave(payload.reason, payload.startDate, payload.resumeDate, role, userEmail);
+      result = handleLeave(payload.reason, payload.startDate, payload.resumeDate, role, userEmail, payload.proofUrl || "");
     } else if (action === "Weekoff") {
       result = handleWeekoff(payload.day, userEmail);
     } else if (role === "teach") {
@@ -195,19 +216,189 @@ function parseState(raw, defaults) {
   }
 }
 
+function getOrCreateFolder(name) {
+  var folders = DriveApp.getFoldersByName(name);
+  return folders.hasNext() ? folders.next() : DriveApp.createFolder(name);
+}
+
+function uploadLeaveProof(base64Data, fileName, mimeType, employeeId) {
+  if (!base64Data || !fileName || !mimeType) throw new Error("Missing proof file data.");
+  var allowed = {
+    "application/pdf": true,
+    "image/jpeg": true,
+    "image/png": true
+  };
+  if (!allowed[mimeType]) throw new Error("Only PDF, JPG, JPEG, and PNG files are allowed.");
+
+  var bytes = Utilities.base64Decode(base64Data);
+  if (bytes.length > 5 * 1024 * 1024) throw new Error("Proof file must be 5 MB or smaller.");
+
+  var safeName = String(fileName).replace(/[\\/:*?"<>|]+/g, "_");
+  var stampedName = fmt(new Date(), "yyyyMMdd_HHmmss") + "_" + employeeId + "_" + safeName;
+  var blob = Utilities.newBlob(bytes, mimeType, stampedName);
+  var folder = getOrCreateFolder(LEAVE_PROOF_FOLDER);
+  var file = folder.createFile(blob);
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  return file.getUrl();
+}
+
+function getOrCreateLeaveRecordsSheet() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(LEAVE_RECORDS);
+  var headers = ["CreatedAt", "Role", "Email", "Name", "Reason", "LeaveStartDate", "ResumeWorkDate", "Status", "ProofDocumentURL"];
+  if (!sheet) {
+    sheet = ss.insertSheet(LEAVE_RECORDS);
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight("bold").setBackground("#F1F5F9");
+    sheet.setFrozenRows(1);
+    sheet.setColumnWidths(1, headers.length, 150);
+  } else {
+    var existing = sheet.getRange(1, 1, 1, Math.max(sheet.getLastColumn(), headers.length)).getValues()[0];
+    for (var i = 0; i < headers.length; i++) {
+      if (!existing[i]) sheet.getRange(1, i + 1).setValue(headers[i]).setFontWeight("bold").setBackground("#F1F5F9");
+    }
+  }
+  return sheet;
+}
+
+function appendLeaveRecord(role, email, name, reason, startDate, resumeDate, proofUrl) {
+  var sheet = getOrCreateLeaveRecordsSheet();
+  sheet.appendRow([
+    new Date(),
+    role === "teach" ? "Educator" : "Employee",
+    email,
+    name,
+    reason || "",
+    startDate,
+    resumeDate,
+    "On Leave",
+    proofUrl || ""
+  ]);
+}
+
+var CLASS_SESSION_HEADERS = ["SessionId", "TeacherEmail", "TeacherName", "Subject", "Student", "StartTime",
+  "EndTime", "MaxEndTime", "Extended", "Status", "ActualEndTime", "DailyRow"];
+
+function getOrCreateClassSessionsSheet() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(CLASS_SESSIONS);
+  if (!sheet) {
+    sheet = ss.insertSheet(CLASS_SESSIONS);
+    sheet.getRange(1, 1, 1, CLASS_SESSION_HEADERS.length).setValues([CLASS_SESSION_HEADERS]).setFontWeight("bold").setBackground("#F1F5F9");
+    sheet.setFrozenRows(1);
+    sheet.setColumnWidths(1, CLASS_SESSION_HEADERS.length, 145);
+  }
+  return sheet;
+}
+
+function startClassSession(teacherEmail, teacherName, subject, student, dailyRow) {
+  var sheet = getOrCreateClassSessionsSheet();
+  var now = new Date();
+  var end = new Date(now.getTime() + 60 * 60000);
+  var maxEnd = new Date(now.getTime() + 90 * 60000);
+  var sessionId = Utilities.getUuid();
+  sheet.appendRow([sessionId, teacherEmail, teacherName, subject || "", student || "", now, end, maxEnd, false, "ongoing", "", dailyRow || ""]);
+  return {
+    id: sessionId,
+    startTime: now.toISOString(),
+    endTime: end.toISOString(),
+    maxEndTime: maxEnd.toISOString(),
+    extended: false,
+    status: "ongoing"
+  };
+}
+
+function findClassSessionRow(sessionId) {
+  if (!sessionId) return null;
+  var sheet = getOrCreateClassSessionsSheet();
+  if (sheet.getLastRow() < 2) return null;
+  var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, CLASS_SESSION_HEADERS.length).getValues();
+  for (var i = 0; i < rows.length; i++) {
+    if (String(rows[i][0]) === String(sessionId)) {
+      return { sheet: sheet, row: i + 2, values: rows[i] };
+    }
+  }
+  return null;
+}
+
+function classSessionFromState(state) {
+  if (!state || !state.classSessionId) return null;
+  var found = findClassSessionRow(state.classSessionId);
+  if (!found) return null;
+  var v = found.values;
+  return {
+    id: v[0],
+    startTime: v[5] instanceof Date ? v[5].toISOString() : "",
+    endTime: v[6] instanceof Date ? v[6].toISOString() : "",
+    maxEndTime: v[7] instanceof Date ? v[7].toISOString() : "",
+    extended: v[8] === true || String(v[8]).toLowerCase() === "true",
+    status: v[9] || "",
+    actualEndTime: v[10] instanceof Date ? v[10].toISOString() : ""
+  };
+}
+
+function extendClassSession(sessionId, teacherEmail) {
+  var found = findClassSessionRow(sessionId);
+  if (!found) return "Class session not found.";
+  var v = found.values;
+  if (String(v[1]).toLowerCase().trim() !== teacherEmail && teacherEmail !== CEO_EMAIL.toLowerCase().trim()) {
+    return "You can only extend your own class.";
+  }
+  if (String(v[9]).toLowerCase() !== "ongoing") return "Class session is already ended.";
+  if (v[8] === true || String(v[8]).toLowerCase() === "true") return "Class already extended once.";
+  found.sheet.getRange(found.row, 7).setValue(v[7]);
+  found.sheet.getRange(found.row, 9).setValue(true);
+  invalidateDashboardCache();
+  return "Class extended by 30 minutes.";
+}
+
+function endClassSession(sessionId) {
+  var found = findClassSessionRow(sessionId);
+  if (!found) return;
+  if (String(found.values[9]).toLowerCase() !== "ongoing") return;
+  found.sheet.getRange(found.row, 10).setValue("ended");
+  found.sheet.getRange(found.row, 11).setValue(new Date());
+  invalidateDashboardCache();
+}
+
+function checkOverdueClasses() {
+  var sheet = getOrCreateClassSessionsSheet();
+  if (sheet.getLastRow() < 2) return;
+  var now = new Date();
+  var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, CLASS_SESSION_HEADERS.length).getValues();
+  for (var i = 0; i < rows.length; i++) {
+    var status = String(rows[i][9] || "").toLowerCase();
+    var maxEnd = rows[i][7] instanceof Date ? rows[i][7] : new Date(rows[i][7]);
+    if (status === "ongoing" && maxEnd && !isNaN(maxEnd.getTime()) && now > maxEnd) {
+      sheet.getRange(i + 2, 10).setValue("ended");
+      sheet.getRange(i + 2, 11).setValue(now);
+    }
+  }
+}
+
+function installClassSessionSafetyTrigger() {
+  var triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction && triggers[i].getHandlerFunction() === "checkOverdueClasses") {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  ScriptApp.newTrigger("checkOverdueClasses").timeBased().everyMinutes(5).create();
+  return "Class session safety trigger installed for every 5 minutes.";
+}
+
 function emptyEmpState() {
   return { sessionStart: null, breakStart: null, todayDate: "", firstLoginToday: "", lastLogoutToday: "",
            todayWorkedMins: 0, todayBreakMins: 0, todayBreakRanges: [], remarksToday: "",
-           onLeaveReason: "", onLeaveStart: null, onLeaveResume: null, onLeaveDays: 0,
+           onLeaveReason: "", onLeaveStart: null, onLeaveResume: null, onLeaveDays: 0, onLeaveProofUrl: "",
            monthKey: "", monthWorkedMins: 0, monthBreakMins: 0, monthLeaves: 0, monthWeekoffs: 0 };
 }
 function emptyTeachState() {
   return { sessionStart: null, breakStart: null, currentSubject: "", currentStudent: "", openDailyRow: null,
-           rowStartTime: null, sessionAccumMins: 0, currentClassBreakRanges: [],
+           rowStartTime: null, sessionAccumMins: 0, currentClassBreakRanges: [], classSessionId: "",
            // Set when leave is marked (handleLeave), read + cleared when the teacher resumes
            // (handleTeacherAction, On Leave -> Active branch) so we can write a "returned from
            // leave" remark instead of silently losing that context.
-           onLeaveReason: "", onLeaveDays: 0, onLeaveStart: null, onLeaveResume: null,
+           onLeaveReason: "", onLeaveDays: 0, onLeaveStart: null, onLeaveResume: null, onLeaveProofUrl: "",
            todayDate: "", todayClassMins: 0, todayClassCount: 0, latestClassInfo: "No Class Today", todayBreakRanges: [],
            weekKey: "", weekClassMins: 0, weekClassCount: 0, monthKey: "", monthClassMins: 0, monthClassCount: 0, monthLeaves: 0 };
 }
@@ -407,7 +598,7 @@ function handleAction(action, userEmail) {
   }
 }
 
-function handleLeave(reason, startDateRaw, resumeDateRaw, role, userEmail) {
+function handleLeave(reason, startDateRaw, resumeDateRaw, role, userEmail, proofUrl) {
   var lock = LockService.getScriptLock();
   lock.waitLock(10000);
   try {
@@ -455,6 +646,7 @@ function handleLeave(reason, startDateRaw, resumeDateRaw, role, userEmail) {
     state.onLeaveDays = numDays;
     state.onLeaveStart = startDate.toISOString();
     state.onLeaveResume = resumeDate.toISOString();
+    state.onLeaveProofUrl = proofUrl || "";
 
     statusSheet.getRange(userRow, 3).setValue("On Leave");
     statusSheet.getRange(userRow, 4).setValue(now);
@@ -470,6 +662,7 @@ function handleLeave(reason, startDateRaw, resumeDateRaw, role, userEmail) {
       syncTeacherMonthly(userName, state, now);
     }
 
+    appendLeaveRecord(role, userEmail, userName, reason, startDate, resumeDate, proofUrl || "");
     invalidateDashboardCache();
     return "Leave marked until " + fmt(resumeDate, "d MMM yyyy") + ".";
   } finally {
@@ -607,6 +800,8 @@ function handleTeacherAction(action, subject, student, userEmail) {
         state.onLeaveReason = ""; state.onLeaveDays = 0; state.onLeaveStart = null;
 
         state.openDailyRow = appendTeacherDailyRow(userName, state, now, returnRemark);
+        var classSession = startClassSession(userEmail, userName, state.currentSubject, state.currentStudent, state.openDailyRow);
+        state.classSessionId = classSession.id;
       } else {
         // Resuming the SAME class after a break: keep writing into the row that's already
         // open instead of starting a new one, so one class = one row even with breaks in it.
@@ -624,7 +819,9 @@ function handleTeacherAction(action, subject, student, userEmail) {
       }
       if (action === "Offline") {
         closeTeacherDailyRow(state.openDailyRow, state.rowStartTime, now, state.sessionAccumMins, state);
+        endClassSession(state.classSessionId);
         state.openDailyRow = null;
+        state.classSessionId = "";
         state.rowStartTime = null;
         state.sessionAccumMins = 0;
         state.currentClassBreakRanges = [];
@@ -693,7 +890,8 @@ function getLiveDashboard() {
           leaveReason: empState.onLeaveReason || "",
           leaveStart: empState.onLeaveStart || "",
           leaveResume: empState.onLeaveResume || "",
-          leaveEnd: dataEmp[i][4] ? new Date(dataEmp[i][4]).toISOString() : ""
+          leaveEnd: dataEmp[i][4] ? new Date(dataEmp[i][4]).toISOString() : "",
+          proofUrl: empState.onLeaveProofUrl || ""
         });
       }
     }
@@ -718,7 +916,9 @@ function getLiveDashboard() {
           leaveReason: teachState.onLeaveReason || "",
           leaveStart: teachState.onLeaveStart || "",
           leaveResume: teachState.onLeaveResume || "",
-          leaveEnd: dataTeach[i][4] ? new Date(dataTeach[i][4]).toISOString() : ""
+          leaveEnd: dataTeach[i][4] ? new Date(dataTeach[i][4]).toISOString() : "",
+          proofUrl: teachState.onLeaveProofUrl || "",
+          classSession: classSessionFromState(teachState)
         });
       }
     }

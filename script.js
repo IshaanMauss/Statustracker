@@ -95,6 +95,11 @@ let lastNotifId = 0;
 let resumeRequestPending = false;
 let undoTimer = null;
 let currentUndoToken = "";
+let classTimer = null;
+let activeClassSessionId = "";
+let activeClassEndTime = "";
+let classWarningShown = false;
+let classPromptShown = false;
 
 // Initialize App
 window.onload = async () => {
@@ -414,6 +419,7 @@ function renderDashboard() {
     const statusFilter = document.getElementById('statusFilter')?.value || "all";
     let html = '';
     let myCurrentStatus = 'Offline';
+    let myClassSession = null;
     let amIInThisRole = false;
     const stats = { active: 0, break: 0, leave: 0, total: 0 };
 
@@ -421,6 +427,7 @@ function renderDashboard() {
     roleUsers.forEach(user => {
         if (user.email === currentUser && user.role === currentRole) {
             myCurrentStatus = user.status;
+            myClassSession = user.classSession || null;
             amIInThisRole = true;
             resumeRequestPending = user.status === "On Leave" ? !!user.pendingResume : false;
         }
@@ -462,6 +469,89 @@ function renderDashboard() {
 
     if (!amIInThisRole && dashboardData.length > 0) renderControls('UNAUTHORIZED');
     else renderControls(myCurrentStatus);
+    syncClassTimer(myClassSession, myCurrentStatus);
+}
+
+function syncClassTimer(session, status) {
+    if (currentRole !== 'teach' || status !== "Active" || !session || session.status !== "ongoing") {
+        stopClassTimer();
+        return;
+    }
+    if (activeClassSessionId === session.id && activeClassEndTime === session.endTime && classTimer) return;
+    stopClassTimer();
+    activeClassSessionId = session.id;
+    activeClassEndTime = session.endTime;
+    classWarningShown = false;
+    classPromptShown = false;
+    classTimer = setInterval(() => tickClassTimer(session), 1000);
+    tickClassTimer(session);
+}
+
+function stopClassTimer() {
+    if (classTimer) clearInterval(classTimer);
+    classTimer = null;
+    activeClassSessionId = "";
+    activeClassEndTime = "";
+    classWarningShown = false;
+    classPromptShown = false;
+}
+
+function tickClassTimer(session) {
+    const start = new Date(session.startTime).getTime();
+    const end = new Date(session.endTime).getTime();
+    if (!start || Number.isNaN(start)) return;
+    const now = Date.now();
+    const elapsedMins = Math.floor((now - start) / 60000);
+
+    if (!classWarningShown && elapsedMins >= 55 && now < end) {
+        classWarningShown = true;
+        showToast("Class ending in 5 minutes.", "info", 7000);
+    }
+
+    if (!classPromptShown && now >= end) {
+        classPromptShown = true;
+        showClassEndPrompt(session);
+    }
+}
+
+function showClassEndPrompt(session) {
+    const canExtend = !session.extended;
+    openModal(`
+        <h3 class="font-bold text-base text-[#0b3d4f] mb-2">Class time completed</h3>
+        <p class="text-sm text-slate-600 mb-5 leading-relaxed">This class has reached its scheduled time. You can extend it once by 30 minutes or end the class now.</p>
+        <div class="grid gap-2">
+            <button id="extendClassBtn" ${canExtend ? "" : "disabled"} class="w-full bg-[#0D9488] text-white hover:bg-[#0b7a70] py-3 rounded-lg text-sm font-semibold">${canExtend ? "Extend by 30 min" : "Extension already used"}</button>
+            <button id="endClassBtn" class="w-full bg-red-50 text-red-600 hover:bg-red-100 py-3 rounded-lg text-sm font-semibold">End Class</button>
+        </div>
+    `);
+    const extendBtn = document.getElementById('extendClassBtn');
+    const endBtn = document.getElementById('endClassBtn');
+    if (extendBtn && canExtend) extendBtn.onclick = () => extendCurrentClass(session.id);
+    if (endBtn) endBtn.onclick = () => {
+        closeModal();
+        sendAction('Offline', {}, { fast: false });
+    };
+    setTimeout(() => {
+        if (activeClassSessionId === session.id && document.getElementById('endClassBtn')) {
+            closeModal();
+            sendAction('Offline', {}, { fast: false });
+        }
+    }, 2 * 60000);
+}
+
+async function extendCurrentClass(sessionId) {
+    const btn = document.getElementById('extendClassBtn');
+    if (btn) {
+        btn.disabled = true;
+        btn.innerText = "Extending...";
+    }
+    const result = await sendAction("Extend Class Session", { classSessionId: sessionId }, { fast: false, skipUndo: true });
+    closeModal();
+    classPromptShown = false;
+    classWarningShown = true;
+    if (result && result.status === "success") {
+        showToast("Class extended by 30 minutes.", "success");
+    }
 }
 
 function escapeHtml(value) {
@@ -533,6 +623,7 @@ function renderLeaveCalendar() {
                     <span>${user.role === 'teach' ? 'Educator' : 'Employee'} · ${escapeHtml(user.status)}</span>
                 </div>
                 <p>${start ? start.toLocaleDateString() : 'Today'} - ${end ? end.toLocaleDateString() : 'Open'} · ${escapeHtml(user.leaveReason || 'No reason added')}</p>
+                ${user.proofUrl ? `<a class="proof-link" href="${escapeHtml(user.proofUrl)}" target="_blank" rel="noopener">View Proof</a>` : ''}
             </div>
         `;
     }).join('')}`;
@@ -711,23 +802,128 @@ function triggerLeave() {
 
 function openLeaveForm() {
     const today = new Date().toISOString().slice(0, 10);
-    showFormModal({
-        title: "Mark Leave",
-        fields: [
-            { id: "reason", label: "Reason", placeholder: "e.g. Not feeling well", required: true },
-            { id: "startDate", label: "Leave starts on", type: "date", value: today, required: true },
-            { id: "resumeDate", label: "Resume work on", type: "date", required: true }
-        ],
-        submitLabel: "Mark Leave",
-        onSubmit: async (values) => {
-            const result = await sendAction("On Leave", {
-                reason: values.reason,
-                startDate: values.startDate,
-                resumeDate: values.resumeDate
-            }, { localStatus: "On Leave", fast: true });
-            if (result && result.status === "success") resumeRequestPending = false;
-        }
+    openModal(`
+        <h3 class="font-bold text-base text-[#0b3d4f] mb-4">Mark Leave</h3>
+        <div class="modal-field mb-4">
+            <label for="leaveReason">Reason</label>
+            <input id="leaveReason" type="text" placeholder="e.g. Not feeling well" />
+        </div>
+        <div class="modal-field mb-4">
+            <label for="leaveStartDate">Leave starts on</label>
+            <input id="leaveStartDate" type="date" value="${today}" />
+        </div>
+        <div class="modal-field mb-4">
+            <label for="leaveResumeDate">Resume work on</label>
+            <input id="leaveResumeDate" type="date" />
+        </div>
+        <div class="modal-field mb-2">
+            <label for="leaveProofFile">Proof document <span class="text-slate-400 font-medium">(optional)</span></label>
+            <input id="leaveProofFile" type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" />
+            <p class="file-help">PDF, JPG, JPEG, or PNG. Max 5 MB.</p>
+            <p id="leaveProofError" class="file-error hidden"></p>
+        </div>
+        <div class="flex gap-2 justify-end mt-5">
+            <button id="modalCancelBtn" class="px-4 py-2 rounded-lg text-sm font-semibold bg-slate-100 text-[#0b3d4f] hover:bg-slate-200">Cancel</button>
+            <button id="leaveSubmitBtn" class="px-4 py-2 rounded-lg text-sm font-semibold bg-[#0D9488] text-white hover:bg-[#0b7a70]">Mark Leave</button>
+        </div>
+    `);
+
+    document.getElementById('modalCancelBtn').onclick = closeModal;
+    document.getElementById('leaveProofFile').onchange = validateLeaveProofFile;
+    document.getElementById('leaveSubmitBtn').onclick = submitLeaveForm;
+}
+
+function validateLeaveProofFile() {
+    const fileInput = document.getElementById('leaveProofFile');
+    const error = document.getElementById('leaveProofError');
+    const file = fileInput && fileInput.files ? fileInput.files[0] : null;
+    if (!error) return true;
+    error.classList.add('hidden');
+    error.innerText = '';
+    if (!file) return true;
+
+    const allowed = ["application/pdf", "image/jpeg", "image/png"];
+    if (!allowed.includes(file.type)) {
+        error.innerText = "Only PDF, JPG, JPEG, and PNG files are allowed.";
+        error.classList.remove('hidden');
+        fileInput.value = "";
+        return false;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+        error.innerText = "Proof document must be 5 MB or smaller.";
+        error.classList.remove('hidden');
+        fileInput.value = "";
+        return false;
+    }
+    return true;
+}
+
+function readFileAsBase64(file) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+        reader.onerror = () => reject(new Error("Could not read proof document."));
+        reader.readAsDataURL(file);
     });
+}
+
+async function uploadLeaveProofFile(file) {
+    const base64Data = await readFileAsBase64(file);
+    const res = await fetch(API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+            action: "Upload Leave Proof",
+            email: currentUser,
+            role: currentRole,
+            base64Data,
+            fileName: file.name,
+            mimeType: file.type
+        })
+    });
+    const json = await res.json();
+    if (json.status !== "success") throw new Error(json.message || "Proof upload failed.");
+    return json.url || "";
+}
+
+async function submitLeaveForm() {
+    const reason = document.getElementById('leaveReason').value.trim();
+    const startDate = document.getElementById('leaveStartDate').value;
+    const resumeDate = document.getElementById('leaveResumeDate').value;
+    const fileInput = document.getElementById('leaveProofFile');
+    const error = document.getElementById('leaveProofError');
+    const submitBtn = document.getElementById('leaveSubmitBtn');
+
+    if (!reason || !startDate || !resumeDate) {
+        showToast("Reason, start date, and resume date are required.", "error");
+        return;
+    }
+    if (!validateLeaveProofFile()) return;
+
+    try {
+        submitBtn.disabled = true;
+        submitBtn.innerText = fileInput.files[0] ? "Uploading..." : "Sending...";
+        let proofUrl = "";
+        if (fileInput.files[0]) proofUrl = await uploadLeaveProofFile(fileInput.files[0]);
+
+        submitBtn.innerText = "Sending...";
+        closeModal();
+        const result = await sendAction("On Leave", {
+            reason,
+            startDate,
+            resumeDate,
+            proofUrl
+        }, { localStatus: "On Leave", fast: true });
+        if (result && result.status === "success") resumeRequestPending = false;
+    } catch (err) {
+        if (error) {
+            error.innerText = err.message || "Proof upload failed. Leave was not submitted.";
+            error.classList.remove('hidden');
+        }
+        showToast(err.message || "Proof upload failed. Leave was not submitted.", "error", 5000);
+        submitBtn.disabled = false;
+        submitBtn.innerText = "Mark Leave";
+    }
 }
 
 function triggerWeekoff() {
