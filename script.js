@@ -87,7 +87,7 @@ const GOOGLE_CLIENT_ID = "178807966999-j9p2ub2kimt46avtqsplm7jc20t9b5k4.apps.goo
 const CEO_EMAIL = "ishaanchaturvedi444@gmail.com";
 
 
-let currentUser = sessionStorage.getItem('aez_user_email') || null;
+let currentUser = localStorage.getItem('aez_user_email') || null;
 let currentRole = 'emp';
 let dashboardData = [];
 let adminRequests = [];
@@ -113,7 +113,7 @@ window.onload = async () => {
             } else {
                 // Was removed from the roster since last login - don't let a stale session
                 // email keep granting access.
-                sessionStorage.removeItem('aez_user_email');
+                localStorage.removeItem('aez_user_email');
                 currentUser = null;
                 renderGoogleButton();
             }
@@ -148,7 +148,7 @@ async function handleCredentialResponse(response) {
 
         if (json.status === "success" && json.authorized) {
             currentUser = email;
-            sessionStorage.setItem('aez_user_email', currentUser);
+            localStorage.setItem('aez_user_email', currentUser);
             // Default to whichever role this account actually has, so an Educator-only
             // account doesn't land on the Admin/Emp tab and see "Unauthorized".
             currentRole = (json.isEmp || json.isCEO) ? 'emp' : 'teach';
@@ -173,7 +173,10 @@ function parseJwt(token) {
 
 function logout() {
     currentUser = null;
-    sessionStorage.removeItem('aez_user_email');
+    localStorage.removeItem('aez_user_email');
+    if (window.google && google.accounts && google.accounts.id) {
+        google.accounts.id.disableAutoSelect();
+    }
     document.getElementById('appScreen').classList.add('hidden');
     document.getElementById('loginScreen').classList.remove('hidden');
     renderGoogleButton();
