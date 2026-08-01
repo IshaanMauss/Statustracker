@@ -46,6 +46,7 @@
  */
 
 var CEO_EMAIL = "ishaanchaturvedi444@gmail.com";
+var DAILY_SUMMARY_EMAILS = [CEO_EMAIL];
 var DASHBOARD_CACHE_KEY = "aez_live_dashboard_v2";
 var DASHBOARD_CACHE_TTL_SEC = 8;
 var ADMIN_QUEUE_KEY = "aez_live_admin_queue_v1";
@@ -364,15 +365,74 @@ function checkOverdueClasses() {
   var sheet = getOrCreateClassSessionsSheet();
   if (sheet.getLastRow() < 2) return;
   var now = new Date();
+  var graceMs = 3 * 60000;
   var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, CLASS_SESSION_HEADERS.length).getValues();
   for (var i = 0; i < rows.length; i++) {
     var status = String(rows[i][9] || "").toLowerCase();
-    var maxEnd = rows[i][7] instanceof Date ? rows[i][7] : new Date(rows[i][7]);
-    if (status === "ongoing" && maxEnd && !isNaN(maxEnd.getTime()) && now > maxEnd) {
-      sheet.getRange(i + 2, 10).setValue("ended");
-      sheet.getRange(i + 2, 11).setValue(now);
+    var extended = rows[i][8] === true || String(rows[i][8]).toLowerCase() === "true";
+    var scheduledEndCell = extended ? rows[i][7] : rows[i][6];
+    var scheduledEnd = scheduledEndCell instanceof Date ? scheduledEndCell : new Date(scheduledEndCell);
+    if (status === "ongoing" && scheduledEnd && !isNaN(scheduledEnd.getTime()) && now.getTime() > scheduledEnd.getTime() + graceMs) {
+      forceEndTeacherClassSession(rows[i], i + 2, scheduledEnd);
     }
   }
+}
+
+function forceEndTeacherClassSession(sessionRow, sheetRow, scheduledEnd) {
+  var sessionSheet = getOrCreateClassSessionsSheet();
+  var sessionId = sessionRow[0];
+  var teacherEmail = String(sessionRow[1] || "").toLowerCase().trim();
+  var teacherName = sessionRow[2] || "";
+  var dailyRow = Number(sessionRow[11] || 0);
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var statusSheet = ss.getSheetByName("Teacher Status");
+
+  sessionSheet.getRange(sheetRow, 10).setValue("ended");
+  sessionSheet.getRange(sheetRow, 11).setValue(scheduledEnd);
+
+  if (!statusSheet || statusSheet.getLastRow() < 2) {
+    invalidateDashboardCache();
+    return;
+  }
+
+  var data = statusSheet.getRange(2, 1, statusSheet.getLastRow() - 1, 6).getValues();
+  for (var i = 0; i < data.length; i++) {
+    var rowEmail = data[i][0] ? data[i][0].toString().toLowerCase().trim() : "";
+    if (rowEmail !== teacherEmail) continue;
+
+    var status = data[i][2] || "Offline";
+    var state = parseState(data[i][5], emptyTeachState());
+    if (state.classSessionId && state.classSessionId !== sessionId) break;
+
+    applyRollover(state, scheduledEnd, true);
+    var rowStart = state.rowStartTime ? new Date(state.rowStartTime) : (sessionRow[5] instanceof Date ? sessionRow[5] : scheduledEnd);
+    var totalMins = Math.max(0, Math.round((scheduledEnd.getTime() - rowStart.getTime()) / 60000));
+    var alreadyCounted = Number(state.sessionAccumMins || 0);
+    var additionalMins = Math.max(0, totalMins - alreadyCounted);
+    if (status === "Active" || status === "On Break") {
+      state.todayClassMins += additionalMins;
+      state.weekClassMins += additionalMins;
+      state.monthClassMins += additionalMins;
+    }
+
+    closeTeacherDailyRow(dailyRow || state.openDailyRow, state.rowStartTime || sessionRow[5], scheduledEnd, totalMins, state);
+    state.sessionStart = null;
+    state.breakStart = null;
+    state.openDailyRow = null;
+    state.classSessionId = "";
+    state.rowStartTime = null;
+    state.sessionAccumMins = 0;
+    state.currentClassBreakRanges = [];
+
+    statusSheet.getRange(i + 2, 3).setValue("Offline");
+    statusSheet.getRange(i + 2, 4).setValue(scheduledEnd);
+    statusSheet.getRange(i + 2, 5).clearContent();
+    statusSheet.getRange(i + 2, 6).setValue(JSON.stringify(state));
+    syncTeacherMonthly(teacherName || data[i][1], state, scheduledEnd);
+    break;
+  }
+
+  invalidateDashboardCache();
 }
 
 function installClassSessionSafetyTrigger() {
@@ -1036,6 +1096,17 @@ function getTeacherTodayTotals() {
   return totals;
 }
 
+function getDailySummaryRecipients() {
+  var seen = {};
+  return (DAILY_SUMMARY_EMAILS || [CEO_EMAIL]).map(function (email) {
+    return String(email || "").toLowerCase().trim();
+  }).filter(function (email) {
+    if (!email || seen[email]) return false;
+    seen[email] = true;
+    return true;
+  });
+}
+
 function sendDailySummaryEmail() {
   var dashboard = getLiveDashboard();
   var stats = buildDashboardStats(dashboard);
@@ -1073,8 +1144,10 @@ function sendDailySummaryEmail() {
     "Generated Automatically by AEZ Live"
   ].join("\n");
 
-  MailApp.sendEmail(CEO_EMAIL, "AEZ Live Daily Operations Summary - " + todayStr(new Date()), body);
-  return "Daily summary sent to " + CEO_EMAIL + ".";
+  var recipients = getDailySummaryRecipients();
+  MailApp.sendEmail(recipients.join(","), "AEZ Live Daily Operations Summary - " + todayStr(new Date()), body);
+  Logger.log("Daily summary sent to: " + recipients.join(", "));
+  return "Daily summary sent to " + recipients.join(", ") + ".";
 }
 
 function installDailySummaryTrigger() {
@@ -1086,6 +1159,27 @@ function installDailySummaryTrigger() {
   }
   ScriptApp.newTrigger("sendDailySummaryEmail").timeBased().everyDays(1).atHour(23).nearMinute(50).create();
   return "Daily summary trigger installed for around 11:50 PM.";
+}
+
+function debugDailySummarySetup() {
+  var triggers = ScriptApp.getProjectTriggers();
+  var dailyTriggers = [];
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction && triggers[i].getHandlerFunction() === "sendDailySummaryEmail") {
+      dailyTriggers.push({
+        handler: triggers[i].getHandlerFunction(),
+        eventType: String(triggers[i].getEventType && triggers[i].getEventType()),
+        source: String(triggers[i].getTriggerSource && triggers[i].getTriggerSource())
+      });
+    }
+  }
+  var message = [
+    "Daily summary recipients: " + getDailySummaryRecipients().join(", "),
+    "Daily summary trigger count: " + dailyTriggers.length,
+    dailyTriggers.length ? JSON.stringify(dailyTriggers) : "No daily summary trigger installed. Run installDailySummaryTrigger()."
+  ].join("\n");
+  Logger.log(message);
+  return message;
 }
 
 // --- ADMIN APPROVAL QUEUE ---
