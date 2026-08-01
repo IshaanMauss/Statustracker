@@ -371,11 +371,32 @@ function checkOverdueClasses() {
     var status = String(rows[i][9] || "").toLowerCase();
     var extended = rows[i][8] === true || String(rows[i][8]).toLowerCase() === "true";
     var scheduledEndCell = extended ? rows[i][7] : rows[i][6];
-    var scheduledEnd = scheduledEndCell instanceof Date ? scheduledEndCell : new Date(scheduledEndCell);
+    var scheduledEnd = coerceSheetDate_(scheduledEndCell);
     if (status === "ongoing" && scheduledEnd && !isNaN(scheduledEnd.getTime()) && now.getTime() > scheduledEnd.getTime() + graceMs) {
       forceEndTeacherClassSession(rows[i], i + 2, scheduledEnd);
     }
   }
+}
+
+function coerceSheetDate_(value) {
+  if (value instanceof Date && !isNaN(value.getTime())) return value;
+  if (!value) return null;
+
+  var text = String(value).trim();
+  var direct = new Date(text);
+  if (!isNaN(direct.getTime())) return direct;
+
+  var match = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (!match) return null;
+
+  return new Date(
+    Number(match[3]),
+    Number(match[2]) - 1,
+    Number(match[1]),
+    Number(match[4] || 0),
+    Number(match[5] || 0),
+    Number(match[6] || 0)
+  );
 }
 
 function forceEndTeacherClassSession(sessionRow, sheetRow, scheduledEnd) {
