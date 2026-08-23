@@ -52,6 +52,8 @@ var DASHBOARD_CACHE_TTL_SEC = 8;
 var ADMIN_QUEUE_KEY = "aez_live_admin_queue_v1";
 var ADMIN_NOTIF_KEY = "aez_live_admin_notifications_v1";
 var UNDO_PREFIX = "aez_live_undo_";
+var UNDO_TTL_MS = 15 * 1000;
+var ADMIN_NOTIF_LIMIT = 25;
 var TZ = "GMT+5:30";
 
 var EMP_DAILY = "Emp Daily Tracker";
@@ -66,6 +68,7 @@ var CLASS_SESSIONS = "ClassSessions";
 
 function doGet(e) {
   try {
+    cleanupExpiredUndoSnapshots();
     var action = e && e.parameter && e.parameter.action;
 
     if (action === "checkAuth") {
@@ -89,7 +92,7 @@ function doGet(e) {
         approvals: roles.isCEO ? getPendingAdminRequests() : [],
         notifications: roles.isCEO ? getAdminNotifications(parseInt(e.parameter.lastId, 10) || 0) : []
       });
-    }gi
+    }
     if (action === "sendDailySummary") {
       var summaryEmail = ((e.parameter.email || "") + "").toLowerCase().trim();
       if (summaryEmail !== CEO_EMAIL.toLowerCase().trim()) {
@@ -107,6 +110,7 @@ function doGet(e) {
 
 function doPost(e) {
   try {
+    cleanupExpiredUndoSnapshots();
     var payload = JSON.parse(e.postData.contents);
     var action = payload.action;
     var userEmail = (payload.email || "").toLowerCase().trim();
@@ -1012,6 +1016,8 @@ function invalidateDashboardCache() { CacheService.getScriptCache().remove(DASHB
 // --- UNDO + DAILY SUMMARY ---
 
 function createUndoSnapshot(role, userEmail, action) {
+  cleanupExpiredUndoSnapshots();
+
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheetName = role === "teach" ? "Teacher Status" : "Regular Status";
   var sheet = ss.getSheetByName(sheetName);
@@ -1030,11 +1036,56 @@ function createUndoSnapshot(role, userEmail, action) {
         values: data[i],
         createdAt: new Date().getTime()
       };
-      PropertiesService.getScriptProperties().setProperty(UNDO_PREFIX + token, JSON.stringify(snapshot));
-      return token;
+      try {
+        PropertiesService.getScriptProperties().setProperty(UNDO_PREFIX + token, JSON.stringify(snapshot));
+        return token;
+      } catch (err) {
+        console.warn("Undo snapshot skipped because property storage is full: " + err.message);
+        cleanupExpiredUndoSnapshots(true);
+        return "";
+      }
     }
   }
   return "";
+}
+
+function cleanupExpiredUndoSnapshots(forceAll) {
+  var props = PropertiesService.getScriptProperties();
+  var all = props.getProperties();
+  var now = new Date().getTime();
+  var keysToDelete = [];
+
+  Object.keys(all).forEach(function (key) {
+    if (key.indexOf(UNDO_PREFIX) !== 0) return;
+    if (forceAll) {
+      keysToDelete.push(key);
+      return;
+    }
+
+    try {
+      var snapshot = JSON.parse(all[key]);
+      var age = now - Number(snapshot.createdAt || 0);
+      if (age > UNDO_TTL_MS) keysToDelete.push(key);
+    } catch (err) {
+      keysToDelete.push(key);
+    }
+  });
+
+  keysToDelete.forEach(function (key) {
+    props.deleteProperty(key);
+  });
+
+  return keysToDelete.length;
+}
+
+function cleanupAezLiveProperties() {
+  var removed = cleanupExpiredUndoSnapshots(true);
+  var props = PropertiesService.getScriptProperties();
+  var notifications = getQueueObject(ADMIN_NOTIF_KEY);
+  if (notifications.length > ADMIN_NOTIF_LIMIT) {
+    setQueueObject(ADMIN_NOTIF_KEY, notifications.slice(notifications.length - ADMIN_NOTIF_LIMIT));
+  }
+  return "Cleanup complete. Removed " + removed + " undo snapshots. Script properties now: " + Object.keys(props.getProperties()).length;
 }
 
 function undoRecentAction(token, userEmail) {
@@ -1228,7 +1279,13 @@ function getQueueObject(key) {
 }
 
 function setQueueObject(key, value) {
-  PropertiesService.getScriptProperties().setProperty(key, JSON.stringify(value || []));
+  try {
+    PropertiesService.getScriptProperties().setProperty(key, JSON.stringify(value || []));
+  } catch (err) {
+    cleanupExpiredUndoSnapshots(true);
+    var compact = Array.isArray(value) ? value.slice(Math.max(0, value.length - 10)) : [];
+    PropertiesService.getScriptProperties().setProperty(key, JSON.stringify(compact));
+  }
 }
 
 function getPendingAdminRequests() {
@@ -1254,7 +1311,7 @@ function pushAdminNotification(name, message, role, eventType, when) {
     createdAt: createdAt.toISOString(),
     timestamp: fmt(createdAt, "hh:mm a")
   });
-  if (notifications.length > 50) notifications = notifications.slice(notifications.length - 50);
+  if (notifications.length > ADMIN_NOTIF_LIMIT) notifications = notifications.slice(notifications.length - ADMIN_NOTIF_LIMIT);
   setQueueObject(ADMIN_NOTIF_KEY, notifications);
 }
 
