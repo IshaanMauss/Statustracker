@@ -89,8 +89,7 @@ function doGet(e) {
         approvals: roles.isCEO ? getPendingAdminRequests() : [],
         notifications: roles.isCEO ? getAdminNotifications(parseInt(e.parameter.lastId, 10) || 0) : []
       });
-    }
-
+    }gi
     if (action === "sendDailySummary") {
       var summaryEmail = ((e.parameter.email || "") + "").toLowerCase().trim();
       if (summaryEmail !== CEO_EMAIL.toLowerCase().trim()) {
